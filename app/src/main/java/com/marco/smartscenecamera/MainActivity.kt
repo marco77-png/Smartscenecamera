@@ -3,6 +3,10 @@ package com.marco.smartscenecamera
 import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
@@ -26,30 +30,41 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.label.ImageLabel
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import com.google.mlkit.vision.objects.DetectedObject
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private lateinit var previewView: PreviewView
+    private lateinit var detectionOverlay: DetectionOverlay
     private lateinit var sceneTitle: TextView
     private lateinit var sceneAdvice: TextView
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val labeler by lazy { ImageLabeling.getClient(ImageLabelerOptions.DEFAULT_OPTIONS) }
+    private val objectDetector by lazy {
+        ObjectDetection.getClient(
+            ObjectDetectorOptions.Builder()
+                .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
+                .enableMultipleObjects()
+                .enableClassification()
+                .build()
+        )
+    }
     private var lastAnalysis = 0L
     private var currentScene = ""
 
-    private data class ScenePreset(
-        val name: String,
-        val advice: String,
-        val exposure: Float
-    )
+    private data class ScenePreset(val name: String, val advice: String, val exposure: Float)
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startCamera()
@@ -61,9 +76,7 @@ class MainActivity : ComponentActivity() {
         buildUi()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
-        } else {
-            permission.launch(Manifest.permission.CAMERA)
-        }
+        } else permission.launch(Manifest.permission.CAMERA)
     }
 
     private fun buildUi() {
@@ -75,71 +88,47 @@ class MainActivity : ComponentActivity() {
             text = "SMARTSCENE"
             textSize = 17f
             letterSpacing = 0.16f
-            setTextColor(0xFFFFFFFF.toInt())
+            setTextColor(Color.WHITE)
             setPadding(20, 18, 20, 14)
         }
         previewView = PreviewView(this).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-
-        // A subtle center focus guide. Scene recognition analyses the complete preview,
-        // rather than pretending ML Kit has produced an object-bounding box.
+        detectionOverlay = DetectionOverlay(this)
         val previewFrame = FrameLayout(this)
-        previewFrame.addView(previewView, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-        val focusGuide = View(this).apply {
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.TRANSPARENT)
-                setStroke(dp(1), 0x99FFFFFF.toInt())
-                cornerRadius = dp(12).toFloat()
-            }
-            alpha = 0.7f
-        }
-        val guideSize = dp(150)
-        val guideParams = FrameLayout.LayoutParams(guideSize, guideSize, Gravity.CENTER)
-        previewFrame.addView(focusGuide, guideParams)
+        previewFrame.addView(previewView, FrameLayout.LayoutParams(-1, -1))
+        previewFrame.addView(detectionOverlay, FrameLayout.LayoutParams(-1, -1))
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(20), dp(16), dp(20), dp(22))
+            setPadding(dp(20), dp(14), dp(20), dp(20))
         }
         sceneTitle = TextView(this).apply {
-            text = "ANALYSING SCENE…"
+            text = "AI SCANNING…"
             textSize = 18f
-            setTextColor(0xFFFFFFFF.toInt())
+            setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(4), dp(8), dp(5))
         }
         sceneAdvice = TextView(this).apply {
-            text = "Point at a view. SmartScene will suggest a camera look."
+            text = "Point at a scene. AI boxes will appear around detected objects."
             textSize = 13f
             setTextColor(0xFFB9C0CE.toInt())
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(2), dp(8), dp(14))
+            setPadding(dp(8), dp(2), dp(8), dp(12))
         }
         val capture = Button(this).apply {
             text = "CAPTURE PHOTO"
-            textSize = 15f
             isAllCaps = false
             setOnClickListener { takePhoto() }
         }
-        panel.addView(sceneTitle, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-        panel.addView(sceneAdvice, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-        panel.addView(capture, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
+        panel.addView(sceneTitle, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(sceneAdvice, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(capture, LinearLayout.LayoutParams(-1, -2))
         root.addView(header)
-        root.addView(previewFrame, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-        ))
+        root.addView(previewFrame, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(panel)
         setContentView(root)
     }
@@ -151,9 +140,7 @@ class MainActivity : ComponentActivity() {
         providerFuture.addListener({
             try {
                 val provider = providerFuture.get()
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(previewView.surfaceProvider)
-                }
+                val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
                 imageCapture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .build()
@@ -163,7 +150,7 @@ class MainActivity : ComponentActivity() {
 
                 analysis.setAnalyzer(cameraExecutor) { proxy ->
                     val now = System.currentTimeMillis()
-                    if (now - lastAnalysis < 700L) {
+                    if (now - lastAnalysis < 350L) {
                         proxy.close()
                         return@setAnalyzer
                     }
@@ -173,21 +160,32 @@ class MainActivity : ComponentActivity() {
                         proxy.close()
                         return@setAnalyzer
                     }
-                    val input = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
-                    labeler.process(input)
-                        .addOnSuccessListener { labels ->
-                            val preset = detectScene(labels)
-                            runOnUiThread { showScene(preset) }
+                    val rotation = proxy.imageInfo.rotationDegrees
+                    val input = InputImage.fromMediaImage(mediaImage, rotation)
+                    val labelsTask = labeler.process(input)
+                    val objectsTask = objectDetector.process(input)
+
+                    labelsTask.addOnSuccessListener { labels ->
+                        val preset = detectScene(labels)
+                        runOnUiThread { showScene(preset) }
+                    }
+                    objectsTask.addOnSuccessListener { objects ->
+                        val frameWidth = if (rotation == 90 || rotation == 270) proxy.height else proxy.width
+                        val frameHeight = if (rotation == 90 || rotation == 270) proxy.width else proxy.height
+                        val boxes = objects.mapNotNull { obj ->
+                            val bounds = obj.boundingBox
+                            val title = obj.labels.maxByOrNull { it.confidence }?.text
+                                ?: "Object"
+                            val confidence = obj.labels.maxByOrNull { it.confidence }?.confidence
+                            val label = if (confidence != null) "$title ${(confidence * 100).roundToInt()}%" else title
+                            DetectionOverlay.Box(
+                                RectF(bounds.left.toFloat(), bounds.top.toFloat(), bounds.right.toFloat(), bounds.bottom.toFloat()),
+                                label
+                            )
                         }
-                        .addOnFailureListener {
-                            runOnUiThread {
-                                if (currentScene.isEmpty()) {
-                                    sceneTitle.text = "SCANNING SCENE"
-                                    sceneAdvice.text = "Keep the camera pointed at the view."
-                                }
-                            }
-                        }
-                        .addOnCompleteListener { proxy.close() }
+                        runOnUiThread { detectionOverlay.setBoxes(boxes, frameWidth, frameHeight) }
+                    }
+                    Tasks.whenAllComplete(labelsTask, objectsTask).addOnCompleteListener { proxy.close() }
                 }
 
                 provider.unbindAll()
@@ -201,37 +199,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun detectScene(labels: List<ImageLabel>): ScenePreset {
-        val names = labels
-            .filter { it.confidence >= 0.28f }
-            .sortedByDescending { it.confidence }
-            .take(8)
-            .map { it.text.lowercase() }
-            .toSet()
-
+        val names = labels.filter { it.confidence >= 0.28f }
+            .sortedByDescending { it.confidence }.take(8).map { it.text.lowercase() }.toSet()
         fun has(vararg words: String) = words.any { word -> names.any { it.contains(word) } }
-
         return when {
-            has("sunset", "sunrise", "dusk", "dawn", "twilight") ->
-                ScenePreset("SUNSET / SUNRISE", "Warm sky detected • protect bright colours", -0.7f)
-            has("flower", "blossom", "petal", "bouquet", "tulip", "rose") ->
-                ScenePreset("FLOWERS", "Nature detail • focus on the subject", 0.3f)
-            has("night", "darkness", "night sky", "moon", "stars") ->
-                ScenePreset("NIGHT", "Low light • hold steady and let in more light", 0.7f)
-            has("food", "dish", "cuisine", "meal", "fruit", "vegetable") ->
-                ScenePreset("FOOD", "Food scene • keep colour and detail balanced", 0.2f)
-            has("dog", "cat", "bird", "animal", "pet", "wildlife") ->
-                ScenePreset("PETS / ANIMALS", "Moving subject • keep focus on the subject", 0.1f)
-            has("person", "face", "portrait", "people", "human") ->
-                ScenePreset("PORTRAIT", "Portrait scene • focus on the person", 0f)
-            has("document", "text", "paper", "book", "receipt") ->
-                ScenePreset("DOCUMENT", "Text scene • keep the page evenly lit", 0.2f)
-            has("mountain", "beach", "ocean", "sea", "landscape", "valley", "forest", "waterfall") ->
-                ScenePreset("LANDSCAPE", "Wide view • preserve sky and scenery detail", -0.1f)
-            has("sky", "cloud", "clouds") ->
-                ScenePreset("SKY / CLOUDS", "Sky detected • preserve bright cloud detail", -0.3f)
-            has("plant", "tree", "garden", "nature", "grass") ->
-                ScenePreset("NATURE", "Outdoor detail • keep natural colours", 0.1f)
-            else -> ScenePreset("GENERAL SCENE", "No clear scene yet • analysing the full view", 0f)
+            has("sunset", "sunrise", "dusk", "dawn", "twilight") -> ScenePreset("SUNSET / SUNRISE", "Warm sky detected • preserving bright colours", -0.7f)
+            has("flower", "blossom", "petal", "bouquet", "tulip", "rose") -> ScenePreset("FLOWERS", "Nature detail • AI is locating visible objects", 0.3f)
+            has("night", "darkness", "night sky", "moon", "stars") -> ScenePreset("NIGHT", "Low light • hold steady", 0.7f)
+            has("food", "dish", "cuisine", "meal", "fruit", "vegetable") -> ScenePreset("FOOD", "Food scene • balanced exposure", 0.2f)
+            has("dog", "cat", "bird", "animal", "pet", "wildlife") -> ScenePreset("PETS / ANIMALS", "Moving subject • keep it in frame", 0.1f)
+            has("person", "face", "portrait", "people", "human") -> ScenePreset("PORTRAIT", "Portrait scene • focus on the person", 0f)
+            has("document", "text", "paper", "book", "receipt") -> ScenePreset("DOCUMENT", "Text scene • keep page evenly lit", 0.2f)
+            has("mountain", "beach", "ocean", "sea", "landscape", "valley", "forest", "waterfall") -> ScenePreset("LANDSCAPE", "Wide view • preserve scenery detail", -0.1f)
+            has("sky", "cloud", "clouds") -> ScenePreset("SKY / CLOUDS", "Sky detected • protect cloud detail", -0.3f)
+            has("plant", "tree", "garden", "nature", "grass") -> ScenePreset("NATURE", "Outdoor detail • natural colours", 0.1f)
+            else -> ScenePreset("GENERAL SCENE", "AI is analysing the full view", 0f)
         }
     }
 
@@ -246,24 +228,21 @@ class MainActivity : ComponentActivity() {
 
     private fun applyScenePreset(preset: ScenePreset) {
         val activeCamera = camera ?: return
-        val exposureState = activeCamera.cameraInfo.exposureState
-        if (!exposureState.isExposureCompensationSupported) return
-        val range = exposureState.exposureCompensationRange
-        val step = exposureState.exposureCompensationStep.toFloat()
-        if (step <= 0f) return
-        val requestedIndex = (preset.exposure / step).roundToInt()
-        val safeIndex = requestedIndex.coerceIn(range.lower, range.upper)
-        activeCamera.cameraControl.setExposureCompensationIndex(safeIndex)
-
-        // Center focus is a supported fallback because image-label classification
-        // returns scene labels, not object coordinates.
-        val point = previewView.meteringPointFactory.createPoint(
-            previewView.width / 2f, previewView.height / 2f
-        )
-        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
-            .setAutoCancelDuration(3, TimeUnit.SECONDS)
-            .build()
-        activeCamera.cameraControl.startFocusAndMetering(action)
+        val state = activeCamera.cameraInfo.exposureState
+        if (state.isExposureCompensationSupported) {
+            val step = state.exposureCompensationStep.toFloat()
+            if (step > 0f) {
+                val index = (preset.exposure / step).roundToInt()
+                    .coerceIn(state.exposureCompensationRange.lower, state.exposureCompensationRange.upper)
+                activeCamera.cameraControl.setExposureCompensationIndex(index)
+            }
+        }
+        if (previewView.width > 0 && previewView.height > 0) {
+            val point = previewView.meteringPointFactory.createPoint(previewView.width / 2f, previewView.height / 2f)
+            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
+                .setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+            activeCamera.cameraControl.startFocusAndMetering(action)
+        }
     }
 
     private fun takePhoto() {
@@ -271,27 +250,76 @@ class MainActivity : ComponentActivity() {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "SmartScene_" + System.currentTimeMillis() + ".jpg")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT >= 29) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SmartSceneCamera")
-            }
+            if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SmartSceneCamera")
         }
         val output = ImageCapture.OutputFileOptions.Builder(
             contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
         ).build()
-        capture.takePicture(output, ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                    Toast.makeText(this@MainActivity, "Saved to Pictures/SmartSceneCamera", Toast.LENGTH_SHORT).show()
-                }
-                override fun onError(exception: ImageCaptureException) {
-                    Toast.makeText(this@MainActivity, "Capture failed: " + exception.message, Toast.LENGTH_LONG).show()
-                }
-            })
+        capture.takePicture(output, ContextCompat.getMainExecutor(this), object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                Toast.makeText(this@MainActivity, "Saved to Pictures/SmartSceneCamera", Toast.LENGTH_SHORT).show()
+            }
+            override fun onError(exception: ImageCaptureException) {
+                Toast.makeText(this@MainActivity, "Capture failed: " + exception.message, Toast.LENGTH_LONG).show()
+            }
+        })
     }
 
     override fun onDestroy() {
         super.onDestroy()
         cameraExecutor.shutdown()
-        if (::sceneTitle.isInitialized) labeler.close()
+        if (::sceneTitle.isInitialized) {
+            labeler.close()
+            objectDetector.close()
+        }
+    }
+
+    private class DetectionOverlay(context: android.content.Context) : View(context) {
+        data class Box(val rect: RectF, val label: String)
+        private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(64, 220, 170)
+            style = Paint.Style.STROKE
+            strokeWidth = 3.5f * resources.displayMetrics.density
+        }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 13f * resources.displayMetrics.density
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+        }
+        private val tagPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xDD10251F.toInt()
+            style = Paint.Style.FILL
+        }
+        private var boxes: List<Box> = emptyList()
+        private var sourceWidth = 0
+        private var sourceHeight = 0
+
+        fun setBoxes(newBoxes: List<Box>, width: Int, height: Int) {
+            boxes = newBoxes
+            sourceWidth = width
+            sourceHeight = height
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (sourceWidth <= 0 || sourceHeight <= 0) return
+            val scale = max(width.toFloat() / sourceWidth, height.toFloat() / sourceHeight)
+            val dx = (width - sourceWidth * scale) / 2f
+            val dy = (height - sourceHeight * scale) / 2f
+            boxes.forEach { item ->
+                val r = RectF(
+                    item.rect.left * scale + dx,
+                    item.rect.top * scale + dy,
+                    item.rect.right * scale + dx,
+                    item.rect.bottom * scale + dy
+                )
+                canvas.drawRoundRect(r, 12f, 12f, boxPaint)
+                val tagWidth = textPaint.measureText(item.label) + 20f
+                val tagTop = (r.top - 34f).coerceAtLeast(0f)
+                canvas.drawRoundRect(r.left, tagTop, r.left + tagWidth, tagTop + 28f, 7f, 7f, tagPaint)
+                canvas.drawText(item.label, r.left + 10f, tagTop + 19f, textPaint)
+            }
+        }
     }
 }
