@@ -296,7 +296,7 @@ class MainActivity : ComponentActivity() {
             val cy get() = (t+b)/2f
         }
         private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.WHITE; style=Paint.Style.STROKE; strokeWidth=dp(2.5f); strokeCap=Paint.Cap.ROUND }
-        private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=0x448FFFFFF; style=Paint.Style.STROKE; strokeWidth=dp(7f) }
+        private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=0x448FFFFFF.toInt(); style=Paint.Style.STROKE; strokeWidth=dp(7f) }
         private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.WHITE; textSize=dp(12f); typeface=Typeface.create("sans-serif-medium",Typeface.BOLD) }
         private var target: Box? = null
         private fun dp(v: Float) = v*resources.displayMetrics.density
