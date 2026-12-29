@@ -64,6 +64,7 @@ class MainActivity : ComponentActivity() {
         )
     }
     private var lastAnalysis = 0L
+    private var lastLabelAnalysis = 0L
     private var currentScene = ""
 
     private data class ScenePreset(val name: String, val advice: String, val exposure: Float)
@@ -162,7 +163,7 @@ class MainActivity : ComponentActivity() {
 
                 analysis.setAnalyzer(cameraExecutor) { proxy ->
                     val now = System.currentTimeMillis()
-                    if (now - lastAnalysis < 350L) {
+                    if (now - lastAnalysis < 250L) {
                         proxy.close()
                         return@setAnalyzer
                     }
@@ -174,13 +175,15 @@ class MainActivity : ComponentActivity() {
                     }
                     val rotation = proxy.imageInfo.rotationDegrees
                     val input = InputImage.fromMediaImage(mediaImage, rotation)
-                    val labelsTask = labeler.process(input)
+                    val labelsTask = if (now - lastLabelAnalysis >= 1200L) {
+                        lastLabelAnalysis = now
+                        labeler.process(input).addOnSuccessListener { labels ->
+                            val preset = detectScene(labels)
+                            runOnUiThread { showScene(preset) }
+                        }
+                    } else Tasks.forResult(emptyList<ImageLabel>())
                     val objectsTask = objectDetector.process(input)
 
-                    labelsTask.addOnSuccessListener { labels ->
-                        val preset = detectScene(labels)
-                        runOnUiThread { showScene(preset) }
-                    }
                     objectsTask.addOnSuccessListener { objects ->
                         val frameWidth = if (rotation == 90 || rotation == 270) proxy.height else proxy.width
                         val frameHeight = if (rotation == 90 || rotation == 270) proxy.width else proxy.height
@@ -201,7 +204,7 @@ class MainActivity : ComponentActivity() {
                         runOnUiThread {
                             detectionOverlay.setBoxes(boxes, frameWidth, frameHeight)
                             if (autoFrameEnabled && mainObject != null) {
-                                adjustZoomForSubject(mainObject.boundingBox, proxy.width, proxy.height)
+                                adjustZoomForSubject(mainObject.boundingBox, frameWidth, frameHeight)
                             }
                         }
                     }
@@ -337,11 +340,34 @@ class MainActivity : ComponentActivity() {
         private var boxes: List<Box> = emptyList()
         private var sourceWidth = 0
         private var sourceHeight = 0
+        private var lastSeenAt = 0L
 
         fun setBoxes(newBoxes: List<Box>, width: Int, height: Int) {
-            boxes = newBoxes
+            val now = System.currentTimeMillis()
             sourceWidth = width
             sourceHeight = height
+            if (newBoxes.isNotEmpty()) {
+                // Blend each new rectangle with the closest previous rectangle of the same label.
+                boxes = newBoxes.map { fresh ->
+                    val old = boxes.filter { it.label.substringBefore(' ') == fresh.label.substringBefore(' ') }
+                        .minByOrNull { previous ->
+                            kotlin.math.abs(previous.rect.centerX() - fresh.rect.centerX()) +
+                                kotlin.math.abs(previous.rect.centerY() - fresh.rect.centerY())
+                        }
+                    if (old == null) fresh else {
+                        val a = 0.42f
+                        Box(RectF(
+                            old.rect.left + (fresh.rect.left - old.rect.left) * a,
+                            old.rect.top + (fresh.rect.top - old.rect.top) * a,
+                            old.rect.right + (fresh.rect.right - old.rect.right) * a,
+                            old.rect.bottom + (fresh.rect.bottom - old.rect.bottom) * a
+                        ), fresh.label)
+                    }
+                }
+                lastSeenAt = now
+            } else if (now - lastSeenAt > 1100L) {
+                boxes = emptyList()
+            }
             invalidate()
         }
 
