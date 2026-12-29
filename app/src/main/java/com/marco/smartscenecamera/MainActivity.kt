@@ -48,6 +48,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var detectionOverlay: DetectionOverlay
     private lateinit var sceneTitle: TextView
     private lateinit var sceneAdvice: TextView
+    private lateinit var autoFrameButton: Button
+    private var autoFrameEnabled = false
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
@@ -119,6 +121,15 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(2), dp(8), dp(12))
         }
+        autoFrameButton = Button(this).apply {
+            text = "AUTO FRAME: OFF"
+            isAllCaps = false
+            setOnClickListener {
+                autoFrameEnabled = !autoFrameEnabled
+                text = if (autoFrameEnabled) "AUTO FRAME: ON" else "AUTO FRAME: OFF"
+                if (!autoFrameEnabled) camera?.cameraControl?.setZoomRatio(1f)
+            }
+        }
         val capture = Button(this).apply {
             text = "CAPTURE PHOTO"
             isAllCaps = false
@@ -126,6 +137,7 @@ class MainActivity : ComponentActivity() {
         }
         panel.addView(sceneTitle, LinearLayout.LayoutParams(-1, -2))
         panel.addView(sceneAdvice, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(autoFrameButton, LinearLayout.LayoutParams(-1, -2))
         panel.addView(capture, LinearLayout.LayoutParams(-1, -2))
         root.addView(header)
         root.addView(previewFrame, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -183,7 +195,15 @@ class MainActivity : ComponentActivity() {
                                 label
                             )
                         }
-                        runOnUiThread { detectionOverlay.setBoxes(boxes, frameWidth, frameHeight) }
+                        val mainObject = objects.maxByOrNull {
+                            it.boundingBox.width().toLong() * it.boundingBox.height().toLong()
+                        }
+                        runOnUiThread {
+                            detectionOverlay.setBoxes(boxes, frameWidth, frameHeight)
+                            if (autoFrameEnabled && mainObject != null) {
+                                adjustZoomForSubject(mainObject.boundingBox, proxy.width, proxy.height)
+                            }
+                        }
                     }
                     Tasks.whenAllComplete(labelsTask, objectsTask).addOnCompleteListener { proxy.close() }
                 }
@@ -196,6 +216,30 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(this, "Camera couldn't start: " + (e.localizedMessage ?: "unknown error"), Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    // Gently adjusts zoom toward the largest centred subject; it does not pan.
+    private fun adjustZoomForSubject(bounds: android.graphics.Rect, imageWidth: Int, imageHeight: Int) {
+        val activeCamera = camera ?: return
+        if (imageWidth <= 0 || imageHeight <= 0) return
+        val centerX = bounds.exactCenterX() / imageWidth.toFloat()
+        val centerY = bounds.exactCenterY() / imageHeight.toFloat()
+        if (centerX !in 0.28f..0.72f || centerY !in 0.25f..0.75f) {
+            sceneAdvice.text = "Subject found • move it closer to the centre for Auto Frame"
+            return
+        }
+        val subjectFraction = max(
+            bounds.width().toFloat() / imageWidth,
+            bounds.height().toFloat() / imageHeight
+        ).coerceAtLeast(0.01f)
+        val desired = (0.42f / subjectFraction).coerceIn(1f, 2.5f)
+        val maxZoom = activeCamera.cameraInfo.zoomState.value?.maxZoomRatio ?: 1f
+        val target = desired.coerceAtMost(maxZoom)
+        val current = activeCamera.cameraInfo.zoomState.value?.zoomRatio ?: 1f
+        val smoothed = current + (target - current) * 0.22f
+        if (kotlin.math.abs(smoothed - current) > 0.035f) {
+            activeCamera.cameraControl.setZoomRatio(smoothed)
+        }
     }
 
     private fun detectScene(labels: List<ImageLabel>): ScenePreset {
